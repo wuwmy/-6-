@@ -1,0 +1,739 @@
+import { create } from 'zustand';
+import { User, Room, GameState, Player, Card, Team, GameRecord } from '../types/game';
+import { createDeck, dealCards, findHearts5, analyzeHand, canBeat, sortCards } from '../engine/gameEngine';
+import { AIPlayer } from '../engine/aiPlayer';
+import { usePeerNetwork, NetMessage } from './peerStore';
+
+// ===== 用户Store =====
+interface UserStore {
+  currentUser: User | null;
+  users: User[];
+  login: (username: string, password: string) => { success: boolean; message: string };
+  register: (username: string, password: string, nickname: string) => { success: boolean; message: string };
+  logout: () => void;
+  updateCoins: (delta: number) => void;
+  updateGameRecord: (won: boolean, isDraw: boolean, playerCount: number, myTeam: string | null, myFinishRank: number) => void;
+  getGameHistory: () => GameRecord[];
+}
+
+const STORAGE_KEY = 'zhaguzi_users';
+const SESSION_KEY = 'zhaguzi_session';
+const HISTORY_KEY = 'zhaguzi_history';
+
+function loadUsers(): User[] {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+  } catch { return []; }
+}
+
+function saveUsers(users: User[]) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(users));
+}
+
+const AVATARS = ['🐲', '🦁', '🐯', '🦊', '🐺', '🐻', '🦅', '🐴'];
+
+export const useUserStore = create<UserStore>((set, get) => ({
+  currentUser: (() => {
+    try {
+      const s = localStorage.getItem(SESSION_KEY);
+      if (s) {
+        const u = JSON.parse(s);
+        const users = loadUsers();
+        return users.find(x => x.id === u.id) || null;
+      }
+    } catch {}
+    return null;
+  })(),
+  users: loadUsers(),
+
+  login: (username, password) => {
+    const users = loadUsers();
+    const user = users.find(u => u.username === username);
+    if (!user) return { success: false, message: '用户名不存在' };
+    // 简单MD5替代：存储哈希
+    const stored = localStorage.getItem(`zhaguzi_pwd_${username}`);
+    if (stored !== btoa(password)) return { success: false, message: '密码错误' };
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ id: user.id }));
+    set({ currentUser: user });
+    return { success: true, message: '登录成功' };
+  },
+
+  register: (username, password, nickname) => {
+    if (username.length < 3) return { success: false, message: '用户名至少3个字符' };
+    if (password.length < 6) return { success: false, message: '密码至少6个字符' };
+    const users = loadUsers();
+    if (users.find(u => u.username === username)) return { success: false, message: '用户名已存在' };
+    
+    const newUser: User = {
+      id: `user_${Date.now()}`,
+      username,
+      nickname: nickname || username,
+      avatar: AVATARS[Math.floor(Math.random() * AVATARS.length)],
+      coins: 1000,
+      level: 1,
+      wins: 0,
+      losses: 0,
+      createdAt: new Date().toISOString(),
+    };
+    
+    users.push(newUser);
+    saveUsers(users);
+    localStorage.setItem(`zhaguzi_pwd_${username}`, btoa(password));
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ id: newUser.id }));
+    set({ currentUser: newUser, users });
+    return { success: true, message: '注册成功' };
+  },
+
+  logout: () => {
+    localStorage.removeItem(SESSION_KEY);
+    set({ currentUser: null });
+  },
+
+  updateCoins: (delta) => {
+    const user = get().currentUser;
+    if (!user) return;
+    const updated = { ...user, coins: user.coins + delta };
+    const users = loadUsers().map(u => u.id === user.id ? updated : u);
+    saveUsers(users);
+    set({ currentUser: updated });
+  },
+
+  updateGameRecord: (won, isDraw, playerCount, myTeam, myFinishRank) => {
+    const user = get().currentUser;
+    if (!user) return;
+
+    // 计算得分
+    let coinsDelta = 0;
+    if (!isDraw) {
+      // 基础分 = 人数 × 10
+      const baseScore = playerCount * 10;
+      // 头游奖励
+      if (myFinishRank === 1) coinsDelta += baseScore;
+      // 胜利奖励
+      if (won) coinsDelta += baseScore;
+      // 失败扣分
+      if (!won) coinsDelta = -Math.floor(baseScore * 0.5);
+    } else {
+      // 平局：小奖
+      coinsDelta = Math.floor(playerCount * 5);
+    }
+
+    // 升级：每3胜升一级
+    const newWins = won ? user.wins + 1 : user.wins;
+    const newLosses = (!isDraw && !won) ? user.losses + 1 : user.losses;
+    const newLevel = Math.max(1, 1 + Math.floor(newWins / 3));
+
+    const updated = {
+      ...user,
+      coins: Math.max(0, user.coins + coinsDelta),
+      wins: newWins,
+      losses: newLosses,
+      level: newLevel,
+    };
+    const users = loadUsers().map(u => u.id === user.id ? updated : u);
+    saveUsers(users);
+    set({ currentUser: updated });
+
+    // 保存对局记录
+    const record: GameRecord = {
+      id: `rec_${Date.now()}`,
+      date: new Date().toISOString(),
+      playerCount,
+      myTeam: myTeam || 'unknown',
+      myFinishRank,
+      result: isDraw ? 'draw' : won ? 'win' : 'lose',
+      coinsDelta,
+      duration: 0,
+    };
+    const history = get().getGameHistory();
+    history.unshift(record);
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(0, 100)));
+  },
+
+  getGameHistory: () => {
+    try {
+      return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    } catch { return []; }
+  },
+}));
+
+// ===== 房间Store =====
+interface RoomStore {
+  rooms: Room[];
+  createRoom: (name: string, maxPlayers: 5 | 6, mode: 'pvp' | 'pve') => Room;
+  joinRoom: (roomId: string, player: Player) => boolean;
+  leaveRoom: (roomId: string, playerId: string) => void;
+  setReady: (roomId: string, playerId: string) => void;
+  deleteRoom: (roomId: string) => void;
+}
+
+export const useRoomStore = create<RoomStore>((set, get) => ({
+  rooms: [],
+
+  createRoom: (name, maxPlayers, mode) => {
+    const room: Room = {
+      id: `room_${Date.now()}`,
+      name,
+      host: '',
+      players: [],
+      maxPlayers,
+      status: 'waiting',
+      gameMode: mode,
+      createdAt: new Date().toISOString(),
+    };
+    set(s => ({ rooms: [...s.rooms, room] }));
+    return room;
+  },
+
+  joinRoom: (roomId, player) => {
+    const room = get().rooms.find(r => r.id === roomId);
+    if (!room || room.players.length >= room.maxPlayers) return false;
+    set(s => ({
+      rooms: s.rooms.map(r =>
+        r.id === roomId
+          ? { ...r, players: [...r.players, player] }
+          : r
+      )
+    }));
+    return true;
+  },
+
+  leaveRoom: (roomId, playerId) => {
+    set(s => ({
+      rooms: s.rooms.map(r =>
+        r.id === roomId
+          ? { ...r, players: r.players.filter(p => p.id !== playerId) }
+          : r
+      ).filter(r => r.players.length > 0)
+    }));
+  },
+
+  setReady: (roomId, playerId) => {
+    set(s => ({
+      rooms: s.rooms.map(r =>
+        r.id === roomId
+          ? { ...r, players: r.players.map(p => p.id === playerId ? { ...p, isReady: true } : p) }
+          : r
+      )
+    }));
+  },
+
+  deleteRoom: (roomId) => {
+    set(s => ({ rooms: s.rooms.filter(r => r.id !== roomId) }));
+  },
+}));
+
+// ===== 游戏Store =====
+interface GameStore {
+  game: GameState;
+  selectedCards: Card[];
+  aiPlayers: Record<string, AIPlayer>;
+  isNetHost: boolean;         // 是否是网络房主
+  netConnected: boolean;      // 是否已连接到网络房间
+  
+  initGame: (players: Player[], playerCount: 5 | 6, myPlayerId: string) => void;
+  playerReady: (playerId: string) => void;
+  declareTeam: (playerId: string, team: 'three' | 'stock' | 'hidden') => void;
+  selectCard: (card: Card) => void;
+  clearSelection: () => void;
+  playCards: (playerId: string) => { success: boolean; message: string };
+  passPlay: (playerId: string) => void;
+  resetGame: () => void;
+  restartGame: () => void;
+  aiTurn: (playerId: string) => void;
+  // 网络方法
+  setNetHost: (isHost: boolean) => void;
+  receiveNetState: (gameState: GameState) => void;
+  broadcastState: () => void;
+}
+
+const initialGameState: GameState = {
+  room: null,
+  players: [],
+  currentTurn: '',
+  lastPlay: null,
+  roundHistory: [],
+  phase: 'waiting',
+  winner: null,
+  headPlayer: null,
+  tailPlayer: null,
+  consecutivePasses: 0,
+  myPlayerId: null,
+  message: '等待游戏开始...',
+  deck: [],
+  roundCount: 0,
+  startTime: null,
+};
+
+export const useGameStore = create<GameStore>((set, get) => ({
+  game: initialGameState,
+  selectedCards: [],
+  aiPlayers: {},
+  isNetHost: false,
+  netConnected: false,
+
+  // ===== 阶段1：进入准备阶段 =====
+  initGame: (players, playerCount, myPlayerId) => {
+    const initializedPlayers = players.map(p => ({
+      ...p,
+      cards: [],
+      team: null,
+      declaredTeam: null,
+      isReady: false,
+      isFinished: false,
+      finishRank: 0,
+    }));
+
+    const aiMap: Record<string, AIPlayer> = {};
+    players.filter(p => p.isAI).forEach(p => {
+      aiMap[p.id] = new AIPlayer(p.id, 'normal');
+    });
+
+    // AI自动准备
+    const readyPlayers = initializedPlayers.map(p =>
+      p.isAI ? { ...p, isReady: true } : p
+    );
+
+    set({
+      game: {
+        ...initialGameState,
+        players: readyPlayers,
+        phase: 'ready',
+        myPlayerId,
+        message: '等待所有玩家准备...',
+      },
+      aiPlayers: aiMap,
+      selectedCards: [],
+    });
+  },
+
+  // ===== 玩家点击准备 =====
+  playerReady: (playerId) => {
+    const { game } = get();
+    if (game.phase !== 'ready') return;
+
+    const updatedPlayers = game.players.map(p =>
+      p.id === playerId ? { ...p, isReady: true } : p
+    );
+
+    const allReady = updatedPlayers.every(p => p.isReady);
+
+    if (allReady) {
+      // 所有人准备 → 进入发牌阶段
+      const playerCount = game.players.length as 5 | 6;
+      const deck = createDeck(playerCount);
+      const hands = dealCards(deck, updatedPlayers.length);
+
+      const dealtPlayers = updatedPlayers.map((p, i) => ({
+        ...p,
+        cards: sortCards(hands[i]),
+        isReady: false,
+      }));
+
+      set({
+        game: {
+          ...get().game,
+          players: dealtPlayers,
+          phase: 'dealing',
+          deck,
+          message: '发牌中...',
+        },
+        selectedCards: [],
+      });
+
+      // 2秒后进入亮牌阶段
+      setTimeout(() => {
+        get().setPhaseAndMessage('declaring', '亮牌环节：有红三的请亮3，没有的请选择扎股或没话');
+      }, 2000);
+    } else {
+      set({
+        game: { ...game, players: updatedPlayers, message: `${updatedPlayers.filter(p => p.isReady).length}/${updatedPlayers.length} 已准备` },
+      });
+    }
+  },
+
+  // ===== 亮牌：玩家声明阵营 =====
+  declareTeam: (playerId, declaredTeam) => {
+    const { game } = get();
+    if (game.phase !== 'declaring') return;
+
+    const updatedPlayers = game.players.map(p =>
+      p.id === playerId ? { ...p, declaredTeam } : p
+    );
+
+    const allDeclared = updatedPlayers.every(p => p.declaredTeam !== null);
+
+    if (allDeclared) {
+      // 所有人亮牌完毕 → 分配真实阵营并开始游戏
+      const playersWithTeams = updatedPlayers.map(p => {
+        const isThreeTeam = p.cards.some(c =>
+          c.rank === '3' && (c.suit === 'hearts' || c.suit === 'diamonds')
+        );
+        return { ...p, team: isThreeTeam ? 'three' : 'stock' };
+      });
+
+      const hands = playersWithTeams.map(p => p.cards);
+      const heartsIdx = findHearts5(hands);
+      const firstPlayer = playersWithTeams[heartsIdx];
+
+      set({
+        game: {
+          ...get().game,
+          players: playersWithTeams,
+          phase: 'playing',
+          currentTurn: firstPlayer.id,
+          message: `${firstPlayer.name} 持有♥5，先出牌！（第一手须出♥5）`,
+          startTime: Date.now(),
+        },
+        selectedCards: [],
+      });
+    } else {
+      const declared = updatedPlayers.filter(p => p.declaredTeam !== null).length;
+      set({
+        game: { ...game, players: updatedPlayers, message: `亮牌中... ${declared}/${updatedPlayers.length}` },
+      });
+    }
+  },
+
+  // 内部工具：设置阶段和消息
+  setPhaseAndMessage: (phase, message) => {
+    set(s => ({ game: { ...s.game, phase, message } }));
+  },
+
+  selectCard: (card) => {
+    const { selectedCards, game } = get();
+    const { myPlayerId, currentTurn } = game;
+    if (myPlayerId !== currentTurn) return;
+    
+    const isSelected = selectedCards.some(c => c.id === card.id);
+    if (isSelected) {
+      set({ selectedCards: selectedCards.filter(c => c.id !== card.id) });
+    } else {
+      set({ selectedCards: [...selectedCards, card] });
+    }
+  },
+
+  clearSelection: () => set({ selectedCards: [] }),
+
+  playCards: (playerId) => {
+    const { selectedCards, game } = get();
+    if (game.currentTurn !== playerId) return { success: false, message: '还没轮到你' };
+    if (selectedCards.length === 0) return { success: false, message: '请选择要出的牌' };
+    
+    const result = analyzeHand(selectedCards);
+    if (result.type === 'invalid') return { success: false, message: '不合法的牌型' };
+    
+    // 第一手出牌限制：必须出包含♥5的牌（单张♥5、含♥5的对子/炸弹/大炸弹）
+    if (!game.lastPlay) {
+      const hasHearts5 = selectedCards.some(c => c.suit === 'hearts' && c.rank === '5');
+      if (!hasHearts5) {
+        const someoneHasHearts5 = game.players.some(p => 
+          p.cards.some(c => c.suit === 'hearts' && c.rank === '5')
+        );
+        if (someoneHasHearts5) {
+          return { success: false, message: '第一手必须出♥5！可出：单张♥5、含♥5的对子、炸弹或大炸弹' };
+        }
+      }
+    }
+    
+    // 检查能否压过上家
+    if (game.lastPlay && game.lastPlay.playerId !== playerId) {
+      if (!canBeat(result, game.lastPlay.handResult)) {
+        return { success: false, message: '牌太小，压不过！' };
+      }
+    }
+    
+    // 执行出牌
+    const updatedPlayers = game.players.map(p => {
+      if (p.id === playerId) {
+        const remaining = p.cards.filter(c => !selectedCards.some(s => s.id === c.id));
+        return { ...p, cards: remaining };
+      }
+      return p;
+    });
+
+    // 检查是否出完
+    const currentPlayer = updatedPlayers.find(p => p.id === playerId)!;
+    let headPlayer = game.headPlayer;
+    let tailPlayer: string | null = game.tailPlayer;
+    let winner: Team | null = game.winner;
+    let phase = game.phase;
+    const playerName = game.players.find(p => p.id === playerId)?.name || '玩家';
+    
+    if (currentPlayer.cards.length === 0) {
+      const finishedCount = updatedPlayers.filter(p => p.isFinished).length;
+      const mark = updatedPlayers.find(p => p.id === playerId)!;
+      mark.isFinished = true;
+      mark.finishRank = finishedCount + 1;
+      
+      // 头游
+      if (finishedCount === 0) {
+        headPlayer = playerId;
+      }
+      
+      // 检查是否游戏结束：某一方全部出完
+      const threeAllFinished = updatedPlayers
+        .filter(p => p.team === 'three')
+        .every(p => p.isFinished);
+      const stockAllFinished = updatedPlayers
+        .filter(p => p.team === 'stock')
+        .every(p => p.isFinished);
+
+      if (threeAllFinished || stockAllFinished) {
+        // 游戏结束
+        const head = updatedPlayers.find(p => p.finishRank === 1);
+        const lastFinished = updatedPlayers
+          .filter(p => p.isFinished)
+          .sort((a, b) => b.finishRank - a.finishRank)[0];
+        tailPlayer = lastFinished?.id || null;
+
+        // 判断胜负：头游所在队全部出完则该队赢，另一方全出完则头游队赢
+        const headTeam = head?.team;
+        if (threeAllFinished && stockAllFinished) {
+          // 两方同时出完（边界情况），按头游队赢
+          winner = headTeam;
+        } else if (threeAllFinished) {
+          winner = 'three';
+        } else {
+          winner = 'stock';
+        }
+
+        phase = 'finished';
+      }
+    }
+
+    // 找下一个出牌玩家
+    const nextPlayer = getNextActivePlayer(updatedPlayers, playerId);
+    
+    // 生成消息
+    let message = '';
+    if (currentPlayer.cards.length === 0) {
+      if (phase === 'finished') {
+        message = `${playerName} 出完啦！游戏结束！`;
+      } else if (currentPlayer.finishRank === 1) {
+        message = `🎉 ${playerName} 是头游！`;
+      } else {
+        message = `${playerName} 第${currentPlayer.finishRank}个出完`;
+      }
+    } else {
+      const handNames: Record<string, string> = {
+        single: '单张', pair: '对子',
+        bomb: '炸弹💣', big_bomb: '大炸弹💣💣',
+        man_tian_fei: '满天飞🎆', royal_bomb: '王炸👑',
+      };
+      message = `${playerName} 出了${handNames[result.type] || '牌'}`;
+    }
+    
+    set(s => ({
+      game: {
+        ...s.game,
+        players: updatedPlayers,
+        currentTurn: nextPlayer?.id || playerId,
+        lastPlay: { playerId, cards: selectedCards, handResult: result },
+        roundHistory: [...s.game.roundHistory, { playerId, cards: selectedCards, action: 'play' }],
+        consecutivePasses: 0,
+        headPlayer,
+        tailPlayer,
+        winner,
+        phase,
+        message,
+      },
+      selectedCards: [],
+    }));
+    
+    return { success: true, message: '出牌成功' };
+  },
+
+  passPlay: (playerId) => {
+    const { game } = get();
+    if (game.currentTurn !== playerId) return;
+    
+    const nextPlayer = getNextActivePlayer(game.players, playerId);
+    const newPasses = game.consecutivePasses + 1;
+    
+    // 所有人都pass，清除上家记录
+    let lastPlay = game.lastPlay;
+    let nextTurn = nextPlayer?.id || playerId;
+    
+    const activePlayers = game.players.filter(p => !p.isFinished);
+    if (newPasses >= activePlayers.length - 1) {
+      // 一圈没人管，需要接风
+      lastPlay = null;
+
+      if (game.lastPlay) {
+        const lastPlayer = game.players.find(p => p.id === game.lastPlay!.playerId);
+        if (lastPlayer && !lastPlayer.isFinished) {
+          // 出牌者还在场（未出完牌）→ 由出牌者自己接风，自由出任意牌
+          nextTurn = game.lastPlay.playerId;
+        } else {
+          // 出牌者已出完牌（出局）→ 由出牌者的下一位活跃玩家接风
+          const afterLastPlay = getNextActivePlayer(game.players, game.lastPlay.playerId);
+          nextTurn = afterLastPlay?.id || playerId;
+        }
+      }
+    }
+    
+    set(s => ({
+      game: {
+        ...s.game,
+        currentTurn: nextTurn,
+        lastPlay,
+        consecutivePasses: lastPlay ? newPasses : 0,
+        roundHistory: [...s.game.roundHistory, { playerId, cards: [], action: 'pass' }],
+        message: `${s.game.players.find(p => p.id === playerId)?.name} 不出`,
+      },
+    }));
+  },
+
+  aiTurn: (playerId) => {
+    const { game, aiPlayers } = get();
+    const ai = aiPlayers[playerId];
+    const player = game.players.find(p => p.id === playerId);
+    if (!ai || !player || game.currentTurn !== playerId) return;
+
+    const isMyTurn = !game.lastPlay || game.lastPlay.playerId === playerId;
+    // 首家出牌（game.lastPlay为null且♥5仍在某玩家手上）必须出含♥5的牌
+    const isFirstPlay = !game.lastPlay;
+    const hearts5StillInPlay = game.players.some(p =>
+      p.cards.some(c => c.suit === 'hearts' && c.rank === '5')
+    );
+    const mustIncludeHearts5 = isFirstPlay && hearts5StillInPlay;
+
+    const chosen = ai.decide(
+      player.cards,
+      isMyTurn ? null : game.lastPlay,
+      player.team,
+      game.players,
+      playerId,
+      mustIncludeHearts5
+    );
+
+    if (chosen.length === 0) {
+      get().passPlay(playerId);
+    } else {
+      set({ selectedCards: chosen });
+      const result = get().playCards(playerId);
+      if (!result.success) {
+        set({ selectedCards: [] });
+        get().passPlay(playerId);
+      }
+    }
+  },
+
+  resetGame: () => {
+    set({ game: initialGameState, selectedCards: [], aiPlayers: {}, isNetHost: false, netConnected: false });
+  },
+
+  // 游戏结束后重新回到准备阶段（保留相同玩家）
+  restartGame: () => {
+    const { game, aiPlayers } = get();
+    const playerCount = game.players.length as 5 | 6;
+
+    // 重置玩家状态，保留身份信息
+    const resetPlayers = game.players.map(p => ({
+      ...p,
+      cards: [],
+      team: null,
+      declaredTeam: null,
+      isReady: false,
+      isFinished: false,
+      finishRank: 0,
+    }));
+
+    // AI自动准备
+    const readyPlayers = resetPlayers.map(p =>
+      p.isAI ? { ...p, isReady: true } : p
+    );
+
+    set({
+      game: {
+        ...initialGameState,
+        players: readyPlayers,
+        phase: 'ready',
+        myPlayerId: game.myPlayerId,
+        message: '新一局，等待所有玩家准备...',
+      },
+      selectedCards: [],
+      // 保留AI实例
+    });
+  },
+
+  // ===== 网络方法 =====
+  setNetHost: (isHost) => {
+    set({ isNetHost: isHost, netConnected: true });
+  },
+
+  receiveNetState: (gameState) => {
+    // Guest 接收 Host 广播的完整游戏状态
+    // 注意：不覆盖 selectedCards（用户正在选牌中）
+    set({ game: gameState });
+  },
+
+  broadcastState: () => {
+    const { isNetHost, game, myPlayerId } = get();
+    if (!isNetHost) return;
+    
+    // 注意：直接广播完整状态（包含手牌）
+    // Guest 端需要根据自己是否是 myPlayerId 来决定是否显示手牌
+    // 但由于 Guest 的 myPlayerId 与 Host 不同，Guest 只看到自己的牌
+    const net = usePeerNetwork();
+    
+    // 为每个连接的 Guest 构建专属的状态（隐藏其他人的手牌）
+    const connections = net.connections;
+    connections.forEach(conn => {
+      const guestState = { ...game };
+      // 隐藏所有非 Guest 的手牌（只保留牌数）
+      guestState.players = game.players.map(p => {
+        if (p.id === conn.playerId) {
+          // Guest 自己的牌，完整保留
+          return p;
+        } else {
+          // 其他人的牌，只保留数量
+          return { ...p, cards: [] };
+        }
+      });
+      // 设置 myPlayerId 为 Guest 的 ID
+      guestState.myPlayerId = conn.playerId;
+      
+      try {
+        conn.conn.send({
+          type: 'game-state',
+          payload: guestState,
+        } as NetMessage);
+      } catch (e) {
+        console.error('[GameStore] Broadcast error:', e);
+      }
+    });
+  },
+}));
+
+// ===== 自动广播：游戏状态变化时，Host 自动广播给所有 Guest =====
+let lastBroadcastPhase = '';
+let lastBroadcastPlayerCount = '';
+useGameStore.subscribe((state) => {
+  if (!state.isNetHost || state.game.phase === 'waiting') return;
+  
+  const playerKey = state.game.players.map(p => `${p.id}:${p.isReady}:${p.declaredTeam}:${p.cards.length}:${p.isFinished}`).join(',');
+  
+  // 节流：只在有意义的变化时广播
+  const shouldBroadcast = 
+    state.game.phase !== lastBroadcastPhase ||
+    playerKey !== lastBroadcastPlayerCount ||
+    state.game.currentTurn !== '' ||
+    state.game.lastPlay !== null;
+  
+  if (!shouldBroadcast) return;
+  
+  lastBroadcastPhase = state.game.phase;
+  lastBroadcastPlayerCount = playerKey;
+  
+  // 调用 broadcastState
+  useGameStore.getState().broadcastState();
+});
+
+function getNextActivePlayer(players: Player[], currentId: string): Player | null {
+  const active = players.filter(p => !p.isFinished);
+  if (active.length <= 1) return null;
+  const idx = active.findIndex(p => p.id === currentId);
+  return active[(idx + 1) % active.length];
+}

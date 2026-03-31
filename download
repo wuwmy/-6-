@@ -1,0 +1,784 @@
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { useGameStore, useUserStore } from '../store';
+import { usePeerNetwork, NetMessage } from '../store/peerStore';
+import { Player, Card, Team } from '../types/game';
+import CardComponent, { CardBacks, CardGroup } from '../components/CardComponent';
+import { analyzeHand, canBeat, sortCards } from '../engine/gameEngine';
+
+interface GamePageProps {
+  onGameEnd: (winner: Team | null) => void;
+  onLeave: () => void;
+  roomCode?: string;
+}
+
+// 每个玩家最近出的牌（含过期时间）
+interface RecentPlay {
+  cards: Card[];
+  handTypeName: string;
+  action: 'play' | 'pass';
+  expireAt: number; // timestamp
+}
+
+const DISPLAY_DURATION = 3500; // 出牌后保留 3.5 秒
+
+export default function GamePage({ onGameEnd, onLeave, roomCode }: GamePageProps) {
+  const { game, selectedCards, selectCard, playCards, passPlay, aiTurn, clearSelection, playerReady, declareTeam, isNetHost } = useGameStore();
+  const { currentUser } = useUserStore();
+  const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [showResult, setShowResult] = useState(false);
+
+  // 每个玩家最近出的牌，保留一段时间
+  const [recentPlays, setRecentPlays] = useState<Record<string, RecentPlay>>({});
+  const recentPlaysRef = useRef<Record<string, RecentPlay>>({});
+  // 用于 cleanup 的 tick timer
+  const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // 监听 roundHistory 变化，记录每次出牌
+  const prevHistoryLen = useRef(0);
+  useEffect(() => {
+    const history = game.roundHistory;
+    if (history.length <= prevHistoryLen.current) return;
+
+    // 找到新增的记录
+    const newEntries = history.slice(prevHistoryLen.current);
+    prevHistoryLen.current = history.length;
+
+    const now = Date.now();
+    const updates: Record<string, RecentPlay> = { ...recentPlaysRef.current };
+
+    for (const entry of newEntries) {
+      if (entry.action === 'play' && entry.cards.length > 0) {
+        const handResult = analyzeHand(entry.cards);
+        updates[entry.playerId] = {
+          cards: entry.cards,
+          handTypeName: getHandTypeName(handResult.type),
+          action: 'play',
+          expireAt: now + DISPLAY_DURATION,
+        };
+      } else if (entry.action === 'pass') {
+        updates[entry.playerId] = {
+          cards: [],
+          handTypeName: '',
+          action: 'pass',
+          expireAt: now + 2000, // 不出提示短一点
+        };
+      }
+    }
+
+    recentPlaysRef.current = updates;
+    setRecentPlays({ ...updates });
+  }, [game.roundHistory]);
+
+  // 定期清除过期记录
+  useEffect(() => {
+    tickRef.current = setInterval(() => {
+      const now = Date.now();
+      const current = recentPlaysRef.current;
+      const filtered: Record<string, RecentPlay> = {};
+      let changed = false;
+      for (const [id, rp] of Object.entries(current)) {
+        if (rp.expireAt > now) {
+          filtered[id] = rp;
+        } else {
+          changed = true;
+        }
+      }
+      if (changed) {
+        recentPlaysRef.current = filtered;
+        setRecentPlays({ ...filtered });
+      }
+    }, 500);
+    return () => {
+      if (tickRef.current) clearInterval(tickRef.current);
+    };
+  }, []);
+
+  // 游戏结束时清空
+  useEffect(() => {
+    if (game.phase === 'waiting') {
+      recentPlaysRef.current = {};
+      setRecentPlays({});
+      prevHistoryLen.current = 0;
+    }
+  }, [game.phase]);
+
+  // Host 端：接收 Guest 的 action 请求并代理执行
+  useEffect(() => {
+    if (!isNetHost || !roomCode) return;
+    const net = usePeerNetwork();
+
+    const oldOnMessage = net.onMessage;
+    net.onMessage = (msg: NetMessage) => {
+      // 先交给原有处理器
+      oldOnMessage?.(msg);
+
+      if (msg.type === 'action') {
+        const { action, playerId, ...rest } = msg.payload;
+        switch (action) {
+          case 'playerReady':
+            playerReady(playerId);
+            break;
+          case 'declareTeam':
+            declareTeam(playerId, rest.team);
+            break;
+          case 'playCards': {
+            const cards = rest.cards as any[];
+            if (cards && cards.length > 0) {
+              clearSelection();
+              cards.forEach((c: any) => selectCard(c));
+              const result = playCards(playerId);
+              if (!result.success) {
+                clearSelection();
+              }
+            }
+            break;
+          }
+          case 'passPlay':
+            passPlay(playerId);
+            break;
+        }
+      }
+    };
+
+    return () => {
+      net.onMessage = oldOnMessage;
+    };
+  }, [isNetHost, roomCode, game.phase]);
+
+  // AI自动亮牌
+  useEffect(() => {
+    if (game.phase !== 'declaring') return;
+
+    // 找出还没亮牌的AI
+    const undeclaredAI = game.players.filter(p => p.isAI && p.declaredTeam === null);
+    if (undeclaredAI.length === 0) return;
+
+    // AI依次亮牌（带延迟）
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    undeclaredAI.forEach((ai, idx) => {
+      const hasRed3 = ai.cards.some(c =>
+        c.rank === '3' && (c.suit === 'hearts' || c.suit === 'diamonds')
+      );
+      const timer = setTimeout(() => {
+        // AI策略：有红三75%概率亮3，没红三60%概率扎股，否则没话
+        let choice: 'three' | 'stock' | 'hidden';
+        if (hasRed3) {
+          choice = Math.random() < 0.75 ? 'three' : 'hidden';
+        } else {
+          choice = Math.random() < 0.6 ? 'stock' : 'hidden';
+        }
+        declareTeam(ai.id, choice);
+      }, (idx + 1) * (800 + Math.random() * 600));
+      timers.push(timer);
+    });
+
+    return () => timers.forEach(t => clearTimeout(t));
+  }, [game.phase, game.players]);
+
+  // AI自动出牌
+  useEffect(() => {
+    if (game.phase !== 'playing') return;
+    const current = game.players.find(p => p.id === game.currentTurn);
+    if (!current || !current.isAI) return;
+    const delay = 1200 + Math.random() * 800;
+    const timer = setTimeout(() => {
+      aiTurn(current.id);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [game.currentTurn, game.phase]);
+
+  // 游戏结束
+  useEffect(() => {
+    if (game.phase === 'finished' && !showResult) {
+      setTimeout(() => setShowResult(true), 800);
+    }
+  }, [game.phase]);
+
+  const myPlayer = game.players.find(p => p.id === game.myPlayerId);
+  const isMyTurn = game.currentTurn === game.myPlayerId;
+
+  const selectedResult = selectedCards.length > 0 ? analyzeHand(selectedCards) : null;
+  const canPlay = selectedResult && selectedResult.type !== 'invalid' && (
+    !game.lastPlay || game.lastPlay.playerId === game.myPlayerId || canBeat(selectedResult, game.lastPlay?.handResult || null)
+  );
+
+  const handlePlayCards = () => {
+    if (!game.myPlayerId) return;
+    if (isNetHost) {
+      // Host 直接本地执行
+      playCards(game.myPlayerId);
+    } else {
+      // Guest 发送操作给 Host
+      const net = usePeerNetwork();
+      net.sendToHost({
+        type: 'action',
+        payload: { action: 'playCards', playerId: game.myPlayerId, cards: selectedCards },
+      });
+      clearSelection();
+    }
+  };
+
+  const handlePass = () => {
+    if (!game.myPlayerId) return;
+    if (isNetHost) {
+      passPlay(game.myPlayerId);
+    } else {
+      const net = usePeerNetwork();
+      net.sendToHost({
+        type: 'action',
+        payload: { action: 'passPlay', playerId: game.myPlayerId },
+      });
+    }
+  };
+
+  const handleDeclareTeam = (team: 'three' | 'stock' | 'hidden') => {
+    if (!game.myPlayerId) return;
+    if (isNetHost) {
+      declareTeam(game.myPlayerId, team);
+    } else {
+      const net = usePeerNetwork();
+      net.sendToHost({
+        type: 'action',
+        payload: { action: 'declareTeam', playerId: game.myPlayerId, team },
+      });
+    }
+  };
+
+  const otherPlayers = game.players.filter(p => p.id !== game.myPlayerId);
+
+  // 判断人类玩家是否持有红三（亮牌阶段用）
+  const myHasRed3 = myPlayer?.cards.some(c =>
+    c.rank === '3' && (c.suit === 'hearts' || c.suit === 'diamonds')
+  ) ?? false;
+
+  // ===== 准备阶段 UI =====
+  if (game.phase === 'ready') {
+    return (
+      <div className="min-h-screen bg-[#0a0f1e] flex flex-col">
+        <div className="flex items-center justify-between px-4 py-2 border-b border-white/10 bg-black/30">
+          <button className="text-sm text-gray-400 hover:text-white" onClick={onLeave}>← 返回</button>
+          <div className="text-sm text-gray-400">{game.players.length}人局 · 扎股子</div>
+          <div className="text-sm text-yellow-400">⏳ 准备中</div>
+        </div>
+        <div className="flex-1 flex flex-col items-center justify-center px-4">
+          <div className="text-4xl mb-6">🃏</div>
+          <h2 className="text-2xl font-bold text-white mb-2">准备开始</h2>
+          <p className="text-gray-400 mb-8">所有玩家准备后自动发牌</p>
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-8 w-full max-w-lg">
+            {game.players.map(p => (
+              <div key={p.id} className={`glass-card p-3 flex items-center gap-3 ${p.id === game.myPlayerId ? 'border-[#f5a623]/30' : ''}`}>
+                <div className="w-10 h-10 rounded-full flex items-center justify-center text-xl border border-white/20">
+                  {p.avatar}
+                </div>
+                <div className="flex-1">
+                  <p className="text-sm text-white">{p.name}{p.id === game.myPlayerId ? '（你）' : ''}</p>
+                  <p className={`text-xs ${p.isReady ? 'text-green-400' : 'text-gray-500'}`}>
+                    {p.isReady ? '✓ 已准备' : '等待中...'}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+          {!myPlayer?.isReady && (
+            <button className="btn-primary px-8 py-3 text-lg" onClick={() => {
+              if (isNetHost) {
+                playerReady(game.myPlayerId!);
+              } else {
+                const net = usePeerNetwork();
+                net.sendToHost({ type: 'action', payload: { action: 'playerReady', playerId: game.myPlayerId! } });
+              }
+            }}>
+              准备
+            </button>
+          )}
+          {myPlayer?.isReady && (
+            <div className="text-green-400 text-lg">✓ 已准备，等待其他玩家...</div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ===== 发牌阶段 UI =====
+  if (game.phase === 'dealing') {
+    return (
+      <div className="min-h-screen bg-[#0a0f1e] flex flex-col items-center justify-center">
+        <div className="text-6xl mb-6 animate-bounce">🃏</div>
+        <h2 className="text-2xl font-bold text-white mb-2">发牌中...</h2>
+        <p className="text-gray-400">正在洗牌和分配手牌</p>
+      </div>
+    );
+  }
+
+  // ===== 亮牌阶段 UI =====
+  if (game.phase === 'declaring') {
+    return (
+      <div className="min-h-screen bg-[#0a0f1e] flex flex-col">
+        <div className="flex items-center justify-between px-4 py-2 border-b border-white/10 bg-black/30">
+          <button className="text-sm text-gray-400 hover:text-white" onClick={onLeave}>← 返回</button>
+          <div className="text-sm text-gray-400">{game.players.length}人局 · 扎股子</div>
+          <div className="text-sm text-yellow-400">🎭 亮牌</div>
+        </div>
+
+        {/* 手牌预览 */}
+        <div className="flex-1 flex flex-col">
+          <div className="px-4 pt-4">
+            <p className="text-sm text-gray-400 text-center mb-2">你的手牌</p>
+            <div className="flex gap-1 justify-center flex-wrap mb-4" style={{ maxHeight: 100 }}>
+              {myPlayer?.cards.map(card => (
+                <CardComponent key={card.id} card={card} disabled />
+              ))}
+            </div>
+          </div>
+
+          {/* 亮牌状态 */}
+          <div className="px-4 py-3">
+            <h3 className="text-sm text-white font-medium mb-3 text-center">亮牌环节</h3>
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-2 mb-4 max-w-lg mx-auto">
+              {game.players.map(p => (
+                <div key={p.id} className={`glass-card p-2 flex items-center gap-2 ${p.id === game.myPlayerId ? 'border-[#f5a623]/30' : ''}`}>
+                  <span className="text-lg">{p.avatar}</span>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs text-white truncate">{p.name}</p>
+                    {p.declaredTeam ? (
+                      <span className={`text-xs ${p.declaredTeam === 'three' ? 'text-red-400' : p.declaredTeam === 'stock' ? 'text-blue-400' : 'text-gray-500'}`}>
+                        {p.declaredTeam === 'three' ? '🔴 亮3' : p.declaredTeam === 'stock' ? '🔵 扎股' : '❓ 没话'}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-gray-500">等待中...</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 亮牌按钮 */}
+          {myPlayer && !myPlayer.declaredTeam && (
+            <div className="px-4 pb-6">
+              <p className="text-sm text-gray-400 text-center mb-3">
+                {myHasRed3
+                  ? '你有红三（♥3/♦3），可以选择亮3或没话'
+                  : '你没有红三，可以选择扎股或没话'
+                }
+              </p>
+              <div className="flex gap-3 justify-center">
+                {myHasRed3 && (
+                  <button
+                    className="px-6 py-3 rounded-lg bg-red-500/20 border border-red-500/40 text-red-300 font-medium hover:bg-red-500/30 transition-all"
+                    onClick={() => handleDeclareTeam('three')}
+                  >
+                    🔴 亮3
+                  </button>
+                )}
+                {!myHasRed3 && (
+                  <button
+                    className="px-6 py-3 rounded-lg bg-blue-500/20 border border-blue-500/40 text-blue-300 font-medium hover:bg-blue-500/30 transition-all"
+                    onClick={() => handleDeclareTeam('stock')}
+                  >
+                    🔵 扎股
+                  </button>
+                )}
+                <button
+                  className="px-6 py-3 rounded-lg bg-white/5 border border-white/20 text-gray-400 font-medium hover:bg-white/10 transition-all"
+                  onClick={() => handleDeclareTeam('hidden')}
+                >
+                  ❓ 没话
+                </button>
+              </div>
+            </div>
+          )}
+          {myPlayer?.declaredTeam && (
+            <div className="px-4 pb-6 text-center text-green-400">
+              ✓ 已选择，等待其他玩家...
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ===== 打牌阶段 UI（原有逻辑）=====
+
+  return (
+    <div className="min-h-screen bg-[#0a0f1e] flex flex-col overflow-hidden">
+      {/* 顶栏 */}
+      <div className="flex items-center justify-between px-4 py-2 border-b border-white/10 bg-black/30">
+        <button
+          className="text-sm text-gray-400 hover:text-white transition-colors flex items-center gap-1"
+          onClick={onLeave}
+        >
+          ← 返回
+        </button>
+        <div className="text-sm text-gray-400">
+          {game.players.length}人局 · 扎股子
+        </div>
+        <div className="text-sm">
+          {game.phase === 'playing' ? (
+            <span className="text-green-400">● 游戏中</span>
+          ) : (
+            <span className="text-yellow-400">游戏结束</span>
+          )}
+        </div>
+      </div>
+
+      {/* 游戏区域 */}
+      <div className="flex-1 flex flex-col relative">
+
+        {/* 对手区域 */}
+        <div className="flex justify-around items-start px-4 pt-4 pb-2 gap-2">
+          {otherPlayers.map((player) => (
+            <OtherPlayerArea
+              key={player.id}
+              player={player}
+              isCurrentTurn={game.currentTurn === player.id}
+              recentPlay={recentPlays[player.id] || null}
+            />
+          ))}
+        </div>
+
+        {/* 中央桌面区域 */}
+        <div className="flex-1 flex flex-col items-center justify-center relative mx-4 my-2">
+          <div className="game-table w-full h-full rounded-2xl flex flex-col items-center justify-center min-h-[200px] relative p-4">
+
+            {/* 桌面中央：展示最后一手出牌 */}
+            {game.lastPlay && game.lastPlay.cards.length > 0 ? (
+              <div className="flex flex-col items-center gap-2">
+                <div className="text-xs text-white/50">
+                  {game.players.find(p => p.id === game.lastPlay?.playerId)?.name} 出牌：
+                </div>
+                <CardGroup cards={game.lastPlay.cards} small />
+                {game.lastPlay.handResult && (
+                  <span className="text-xs px-2 py-0.5 bg-black/30 rounded-full text-yellow-300">
+                    {getHandTypeName(game.lastPlay.handResult.type)}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="text-white/30 text-sm">等待出牌...</div>
+            )}
+
+            {/* 消息提示 */}
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 text-sm text-white/60 bg-black/30 px-3 py-1 rounded-full whitespace-nowrap">
+              {game.message}
+            </div>
+
+            {/* 轮到谁提示 */}
+            {isMyTurn && game.phase === 'playing' && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 text-sm text-[#f5a623] bg-black/40 px-3 py-1 rounded-full animate-pulse-gold">
+                轮到你出牌！
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 我的区域 */}
+        <div className="bg-black/40 px-4 pt-3 pb-4 border-t border-white/10">
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xl">{myPlayer?.avatar}</span>
+              <div>
+                <span className="text-sm font-medium text-white">{myPlayer?.name}</span>
+                <span className="ml-2 text-xs text-gray-400">({myPlayer?.cards.length}张)</span>
+              </div>
+              {myPlayer?.team && (
+                <span className={`text-xs px-2 py-0.5 rounded-full ${
+                  myPlayer.team === 'three' ? 'bg-red-500/20 text-red-300' : 'bg-blue-500/20 text-blue-300'
+                }`}>
+                  {myPlayer.declaredTeam === 'hidden'
+                    ? '❓ 未知阵营'
+                    : myPlayer.team === 'three'
+                      ? '🔴 三家'
+                      : '🔵 股家'
+                  }
+                </span>
+              )}
+              {/* 我最近出的牌提示 */}
+              {recentPlays[game.myPlayerId ?? ''] && (
+                <span className="text-xs text-white/40 ml-1">
+                  {recentPlays[game.myPlayerId ?? ''].action === 'pass'
+                    ? '（不出）'
+                    : `（出了${recentPlays[game.myPlayerId ?? ''].handTypeName}）`
+                  }
+                </span>
+              )}
+            </div>
+
+            {/* 操作按钮 */}
+            {isMyTurn && game.phase === 'playing' && (
+              <div className="flex gap-2">
+                {game.lastPlay && game.lastPlay.playerId !== game.myPlayerId && (
+                  <button
+                    className="btn-secondary text-sm px-4 py-1.5"
+                    onClick={handlePass}
+                  >
+                    不出
+                  </button>
+                )}
+                <button
+                  className={`text-sm px-4 py-1.5 rounded-lg font-medium transition-all ${
+                    canPlay
+                      ? 'btn-primary'
+                      : 'bg-gray-700 text-gray-500 cursor-not-allowed'
+                  }`}
+                  onClick={handlePlayCards}
+                  disabled={!canPlay}
+                >
+                  出牌 {selectedCards.length > 0 ? `(${selectedCards.length})` : ''}
+                </button>
+                {selectedCards.length > 0 && (
+                  <button className="btn-secondary text-sm px-3 py-1.5" onClick={clearSelection}>
+                    取消
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 手牌 */}
+          <div className="flex gap-1 overflow-x-auto pb-1 justify-center flex-wrap" style={{ maxHeight: 110 }}>
+            {myPlayer?.cards.map((card) => (
+              <CardComponent
+                key={card.id}
+                card={card}
+                selected={selectedCards.some(c => c.id === card.id)}
+                onClick={() => selectCard(card)}
+                disabled={!isMyTurn || game.phase !== 'playing'}
+              />
+            ))}
+          </div>
+
+          {/* 选牌提示 */}
+          {isMyTurn && selectedCards.length > 0 && selectedResult && (
+            <div className="mt-2 text-center text-xs">
+              <span className={selectedResult.type === 'invalid' ? 'text-red-400' : 'text-green-400'}>
+                {selectedResult.type === 'invalid' ? '❌ 不合法牌型' : `✅ ${getHandTypeName(selectedResult.type)}`}
+                {selectedResult.type !== 'invalid' && game.lastPlay && game.lastPlay.playerId !== game.myPlayerId && (
+                  canBeat(selectedResult, game.lastPlay.handResult) ? ' · 可以出' : ' · 太小了'
+                )}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 游戏结果弹窗 */}
+      {showResult && (
+        <GameResultModal
+          game={game}
+          myPlayer={myPlayer}
+          onContinue={() => { setShowResult(false); onGameEnd(game.winner); }}
+        />
+      )}
+    </div>
+  );
+}
+
+// 其他玩家区域
+function OtherPlayerArea({ player, isCurrentTurn, recentPlay }: {
+  player: Player;
+  isCurrentTurn: boolean;
+  recentPlay: RecentPlay | null;
+}) {
+  // 计算剩余显示时间百分比（用于淡出动效）
+  const [opacity, setOpacity] = useState(1);
+  useEffect(() => {
+    if (!recentPlay) { setOpacity(1); return; }
+    const update = () => {
+      const remaining = recentPlay.expireAt - Date.now();
+      const total = recentPlay.action === 'pass' ? 2000 : DISPLAY_DURATION;
+      // 最后 800ms 开始淡出
+      const fadeStart = 800;
+      if (remaining <= 0) {
+        setOpacity(0);
+      } else if (remaining < fadeStart) {
+        setOpacity(remaining / fadeStart);
+      } else {
+        setOpacity(1);
+      }
+    };
+    update();
+    const t = setInterval(update, 100);
+    return () => clearInterval(t);
+  }, [recentPlay]);
+
+  const showCards = recentPlay?.action === 'play' && recentPlay.cards.length > 0;
+  const showPass = recentPlay?.action === 'pass';
+
+  return (
+    <div className="flex flex-col items-center gap-1 min-w-[80px]">
+      {/* 手牌背面 */}
+      <CardBacks count={player.cards.length} small />
+
+      {/* 头像 */}
+      <div className={`player-avatar w-10 h-10 text-lg ${isCurrentTurn ? 'active' : ''} ${player.isFinished ? 'opacity-50' : ''}`}>
+        {player.avatar}
+        {isCurrentTurn && (
+          <div className="absolute -top-1 -right-1 w-4 h-4 bg-[#ff6b35] rounded-full flex items-center justify-center">
+            <div className="w-2 h-2 bg-white rounded-full animate-ping" />
+          </div>
+        )}
+      </div>
+
+      {/* 名字、阵营和剩余牌数 */}
+      <div className="text-center">
+        <p className="text-xs text-white font-medium truncate max-w-[70px]">
+          {player.name}
+          {!player.isFinished && (
+            <span className="ml-1 text-gray-400">{player.cards.length}张</span>
+          )}
+        </p>
+        {player.team && (
+          <span className={`text-xs ${
+            player.declaredTeam === 'hidden' ? 'text-gray-500' :
+            player.team === 'three' ? 'text-red-400' : 'text-blue-400'
+          }`}>
+            {player.declaredTeam === 'hidden'
+              ? '❓ 未知'
+              : player.team === 'three'
+                ? '三家'
+                : '股家'
+            }
+          </span>
+        )}
+        {player.isFinished && (
+          <span className="block text-xs text-yellow-400">第{player.finishRank}名</span>
+        )}
+      </div>
+
+      {/* 最近出的牌（保留显示 + 淡出） */}
+      <div
+        className="flex flex-col items-center gap-0.5 min-h-[52px] transition-opacity duration-200"
+        style={{ opacity }}
+      >
+        {showCards && (
+          <>
+            <div className="flex gap-0.5 flex-wrap justify-center max-w-[100px]">
+              {recentPlay!.cards.slice(0, 5).map(c => (
+                <CardComponent key={c.id} card={c} small />
+              ))}
+              {recentPlay!.cards.length > 5 && (
+                <span className="text-gray-400 text-xs self-center">+{recentPlay!.cards.length - 5}</span>
+              )}
+            </div>
+            <span className="text-xs text-yellow-300/80 bg-black/30 px-1.5 rounded-full">
+              {recentPlay!.handTypeName}
+            </span>
+          </>
+        )}
+        {showPass && (
+          <span className="text-xs text-gray-400/80 bg-black/30 px-2 py-0.5 rounded-full">
+            不出
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// 游戏结果弹窗
+function GameResultModal({ game, myPlayer, onContinue }: {
+  game: any;
+  myPlayer: Player | undefined;
+  onContinue: () => void;
+}) {
+  const myTeam = myPlayer?.team;
+  const isWinner = game.winner && myTeam === game.winner;
+  const isDraw = game.winner === null && game.phase === 'finished';
+
+  // 计算得分
+  const playerCount = game.players?.length || 6;
+  let coinsDelta = 0;
+  if (!isDraw) {
+    const baseScore = playerCount * 10;
+    if (myPlayer?.finishRank === 1) coinsDelta += baseScore;
+    if (isWinner) coinsDelta += baseScore;
+    if (!isWinner) coinsDelta = -Math.floor(baseScore * 0.5);
+  } else {
+    coinsDelta = Math.floor(playerCount * 5);
+  }
+
+  const duration = game.startTime ? Math.floor((Date.now() - game.startTime) / 1000) : 0;
+  const minutes = Math.floor(duration / 60);
+  const seconds = duration % 60;
+
+  // 已出完的按排名排，未出完的放后面
+  const sortedPlayers = [...game.players].sort((a: Player, b: Player) => {
+    if (a.finishRank > 0 && b.finishRank > 0) return a.finishRank - b.finishRank;
+    if (a.finishRank > 0) return -1;
+    if (b.finishRank > 0) return 1;
+    return a.cards.length - b.cards.length;
+  });
+
+  return (
+    <div className={`fixed inset-0 flex items-center justify-center z-50 px-4 ${isWinner ? 'win-overlay' : isDraw ? '' : 'lose-overlay'}`}>
+      <div className="glass-card p-8 w-full max-w-sm text-center animate-fade-in">
+        <div className="text-6xl mb-4">
+          {isDraw ? '🤝' : isWinner ? '🏆' : '💔'}
+        </div>
+
+        <h2 className="text-2xl font-bold mb-2">
+          {isDraw ? '平局！' : isWinner ? '胜利！' : '败北...'}
+        </h2>
+
+        <p className="text-gray-400 mb-2 text-sm">
+          {game.winner === 'three' ? '三家（红三方）全部出完，获胜！' :
+           game.winner === 'stock' ? '股家全部出完，获胜！' : '平局！'}
+        </p>
+
+        {/* 得分详情 */}
+        <div className="glass-card p-3 mb-4 flex items-center justify-between text-sm">
+          <div>
+            <span className="text-gray-400">用时 </span>
+            <span className="text-white">{minutes}:{seconds.toString().padStart(2, '0')}</span>
+          </div>
+          <div>
+            <span className="text-gray-400">第 </span>
+            <span className="text-white">{myPlayer?.finishRank || '-'}</span>
+            <span className="text-gray-400"> 名</span>
+          </div>
+          <div>
+            <span className={`font-bold ${coinsDelta >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+              {coinsDelta >= 0 ? '+' : ''}{coinsDelta} 💰
+            </span>
+          </div>
+        </div>
+
+        <div className="space-y-2 mb-6">
+          {sortedPlayers.map((p: Player) => (
+            <div key={p.id} className={`flex items-center gap-3 rounded-lg px-3 py-2 ${p.finishRank === 0 ? 'bg-red-500/5 opacity-60' : 'bg-white/5'}`}>
+              <span className="text-lg">
+                {p.finishRank === 1 ? '🥇' : p.finishRank === 2 ? '🥈' : p.finishRank === 3 ? '🥉' :
+                 p.finishRank > 0 ? `${p.finishRank}名` : '⏳'}
+              </span>
+              <span className="text-sm text-white flex-1 text-left">{p.name}</span>
+              {p.finishRank === 0 && (
+                <span className="text-xs text-gray-500">{p.cards.length}张</span>
+              )}
+              <span className={`text-xs px-2 py-0.5 rounded ${p.team === 'three' ? 'bg-red-500/20 text-red-300' : 'bg-blue-500/20 text-blue-300'}`}>
+                {p.team === 'three' ? '三家' : '股家'}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        <button className="btn-primary w-full" onClick={onContinue}>
+          再来一局
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function getHandTypeName(type: string): string {
+  const names: Record<string, string> = {
+    single: '单张',
+    pair: '对子',
+    bomb: '炸弹💣',
+    big_bomb: '大炸弹💣💣',
+    man_tian_fei: '满天飞🎆',
+    royal_bomb: '王炸👑',
+    invalid: '无效',
+  };
+  return names[type] || type;
+}

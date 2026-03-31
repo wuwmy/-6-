@@ -1,0 +1,451 @@
+import React, { useState, useEffect } from 'react';
+import { useUserStore, useGameStore } from '../store';
+import { usePeerNetwork } from '../store/peerStore';
+import { Player, Room } from '../types/game';
+
+interface RoomPageProps {
+  room: Room;
+  myPlayer: Player;
+  onStartGame: () => void;
+  onLeave: () => void;
+  roomCode?: string;
+  isNetHost?: boolean;  // 当前用户是否是网络房主
+}
+
+const AI_NAMES = ['赵老六', '李三儿', '张大嘴', '王翠花', '刘大妈'];
+const AI_AVATARS = ['🤖', '👾', '🎭', '🦸', '🧙'];
+
+export default function RoomPage({ room: initialRoom, myPlayer, onStartGame, onLeave, roomCode, isNetHost }: RoomPageProps) {
+  const { currentUser } = useUserStore();
+  const { initGame } = useGameStore();
+  const [remotePlayers, setRemotePlayers] = useState<Player[]>([]);
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const [myPlayerReady, setMyPlayerReady] = useState(myPlayer.isReady || false);
+  const [hostId, setHostId] = useState(initialRoom.host);
+  const [maxPlayersFromNet, setMaxPlayersFromNet] = useState(initialRoom.maxPlayers);
+  
+  // ===== Host 端：监听远程玩家加入 =====
+  // 使用 ref 跟踪远程玩家列表，避免 React 状态更新延迟导致广播遗漏
+  const remotePlayersRef = React.useRef<Player[]>([]);
+  const hostCallbackRegisteredRef = React.useRef(false);
+
+  // 同步 ref 与 state
+  useEffect(() => {
+    remotePlayersRef.current = remotePlayers;
+  }, [remotePlayers]);
+
+  useEffect(() => {
+    if (!isNetHost) return;
+    
+    // 防止 StrictMode 重复注册
+    if (hostCallbackRegisteredRef.current) {
+      console.log('[RoomPage-Host] Skipping duplicate callback registration');
+      return;
+    }
+    hostCallbackRegisteredRef.current = true;
+    
+    const net = usePeerNetwork();
+
+    // React 层只负责更新 UI（remotePlayers 状态）
+    // 广播逻辑已在 peerStore 层处理（不依赖 React 回调时序）
+    net.onPlayerJoin = (info) => {
+      console.log('[RoomPage-Host] Player joined (UI update):', info.playerName, info.playerId);
+      const newPlayer: Player = {
+        id: info.playerId,
+        name: info.playerName,
+        avatar: info.avatar,
+        isHuman: true,
+        isAI: false,
+        cards: [],
+        team: null,
+        declaredTeam: null,
+        isReady: false,
+        position: 0,
+        isFinished: false,
+        finishRank: 0,
+      };
+      setRemotePlayers(prev => [...prev, newPlayer]);
+      remotePlayersRef.current = [...remotePlayersRef.current, newPlayer];
+    };
+
+    net.onPlayerLeave = ({ peerId, playerId }) => {
+      console.log('[RoomPage-Host] Player left, peerId:', peerId, 'playerId:', playerId);
+      setRemotePlayers(prev => prev.filter(p => p.id !== playerId && p.id !== peerId));
+      remotePlayersRef.current = remotePlayersRef.current.filter(p => p.id !== playerId && p.id !== peerId);
+    };
+
+    // Host 端处理 Guest 的 action 消息（如 roomReady）
+    const oldOnMessage = net.onMessage;
+    net.onMessage = (msg) => {
+      // 先交给原有处理器（game-state 等）
+      oldOnMessage?.(msg);
+
+      if (msg.type === 'action') {
+        const { action, playerId } = msg.payload;
+        console.log('[RoomPage-Host] Received action:', action, 'from playerId:', playerId);
+        if (action === 'roomReady') {
+          // 标记远程玩家为已准备
+          // 使用 functional update + ref 双保险确保更新正确
+          setRemotePlayers(prev => {
+            console.log('[RoomPage-Host] setRemotePlayers functional update, prev length:', prev.length, prev.map(p => p.id));
+            const updated = prev.map(p =>
+              p.id === playerId ? { ...p, isReady: true } : p
+            );
+            // 如果 prev 为空（React 状态异步丢失），用 ref 作为备份
+            if (prev.length === 0 && remotePlayersRef.current.length > 0) {
+              const fromRef = remotePlayersRef.current.map(p =>
+                p.id === playerId ? { ...p, isReady: true } : p
+              );
+              console.log('[RoomPage-Host] Fallback to ref, ref length:', fromRef.length);
+              remotePlayersRef.current = fromRef;
+              return fromRef;
+            }
+            remotePlayersRef.current = updated;
+            return updated;
+          });
+          console.log('[RoomPage-Host] Player set ready done, playerId:', playerId);
+        }
+      }
+    };
+
+    return () => {
+      // 不清除回调，避免 StrictMode unmount 误杀
+      console.log('[RoomPage-Host] cleanup (not clearing callbacks)');
+    };
+  }, [isNetHost]);
+
+  // ===== Guest 端：接收 Host 广播的房间状态 =====
+  // 使用 ref 防止 StrictMode double-mount 导致 onRoomState 被清除
+  const roomStateRegisteredRef = React.useRef(false);
+  
+  useEffect(() => {
+    console.log('[RoomPage-Guest] useEffect fired, isNetHost:', isNetHost, 'ref:', roomStateRegisteredRef.current);
+    if (isNetHost) return;
+    
+    // 防止 StrictMode 重复注册导致 cleanup 时清除回调
+    if (roomStateRegisteredRef.current) {
+      console.log('[RoomPage-Guest] Skipping duplicate onRoomState registration');
+      return;
+    }
+    roomStateRegisteredRef.current = true;
+    
+    const net = usePeerNetwork();
+    console.log('[RoomPage-Guest] Registering onRoomState callback');
+    
+    net.onRoomState = (state: any) => {
+      console.log('[RoomPage-Guest] Received room-state:', JSON.stringify({
+        playerCount: state.players?.length,
+        host: state.host,
+        maxPlayers: state.maxPlayers,
+        players: state.players?.map((p: any) => ({ id: p.id, name: p.name })),
+      }));
+      if (state.players) {
+        // Host 广播的玩家列表，包含所有玩家（本地+远程）
+        // 找到自己的数据，其余作为远程玩家
+        const myData = state.players.find((p: any) => p.id === myPlayer.id);
+        const others = state.players.filter((p: any) => p.id !== myPlayer.id);
+        console.log('[RoomPage-Guest] myPlayer.id:', myPlayer.id, 'found:', !!myData, 'others:', others.length);
+        setRemotePlayers(others);
+        
+        if (myData) {
+          setMyPlayerReady(myData.isReady);
+        }
+      }
+      if (state.host) {
+        setHostId(state.host);
+      }
+      if (state.maxPlayers) {
+        setMaxPlayersFromNet(state.maxPlayers);
+      }
+      if (state.gameStarted) {
+        // Host 通知游戏开始了
+        onGameStartFromHost(state.gameState);
+      }
+    };
+
+    return () => {
+      // 不清除 onRoomState，避免 StrictMode unmount 误杀
+      console.log('[RoomPage-Guest] cleanup (not clearing onRoomState)');
+    };
+  }, [isNetHost, myPlayer.id]);
+
+  // ===== Guest 端：接收 Host 游戏开始通知 =====
+  const onGameStartFromHost = (gameState: any) => {
+    // Host 通知游戏开始，Guest 直接跳到游戏页面
+    console.log('[RoomPage-Guest] Game start notification from Host, navigating to game page');
+    onStartGame();
+  };
+
+  // 获取最新房间状态
+  // Host 端直接使用 initialRoom（来自 App.tsx 的 setCurrentRoom，包含 Host 自己）
+  const room = isNetHost
+    ? initialRoom
+    : { ...initialRoom, maxPlayers: maxPlayersFromNet, host: hostId };
+
+  const effectiveHost = isNetHost
+    ? (currentUser?.id || room.host)
+    : hostId;
+
+  // Host 端的 isHost 判断
+  const isRoomHost = isNetHost
+    ? true  // 创建房间的人就是 host
+    : false; // Guest 不是 host
+
+  // 所有玩家（本地 + 远程）
+  const allPlayers = isNetHost
+    ? room.players.map(p => ({ ...p, isReady: p.id === myPlayer.id ? myPlayerReady : p.isReady })).concat(remotePlayers)
+    : [myPlayer, ...remotePlayers].map((p, i) => ({ ...p, isReady: i === 0 ? myPlayerReady : p.isReady }));
+
+  const effectiveMaxPlayers = room.maxPlayers;
+
+  // Host 端：检查是否所有人都准备好了
+  const allReady = isNetHost && allPlayers.length >= 2 && allPlayers.every(p => p.isReady || p.id === effectiveHost);
+
+  // ===== Host：当玩家准备状态变化时广播房间状态 =====
+  // 注意：玩家加入时的广播已在 onPlayerJoin 回调中直接触发（不走 useEffect）
+  useEffect(() => {
+    if (!isNetHost) return;
+    if (remotePlayers.length === 0) return; // 没有远程玩家时不需要广播
+
+    const net = usePeerNetwork();
+    const roomState = {
+      players: allPlayers,
+      host: effectiveHost,
+      maxPlayers: effectiveMaxPlayers,
+      roomCode: roomCode || '',
+    };
+    
+    console.log('[RoomPage-Host] Broadcasting room-state (state change), players:', allPlayers.length);
+    net.broadcastRoomState(roomState);
+  }, [isNetHost, remotePlayers.length, myPlayerReady]);
+
+  // ===== Host 自动倒计时开始 =====
+  useEffect(() => {
+    if (allReady && isNetHost && allPlayers.length >= 2) {
+      setCountdown(3);
+      const timer = setInterval(() => {
+        setCountdown(prev => {
+          if (prev === null || prev <= 1) {
+            clearInterval(timer);
+            return null;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+      
+      const startTimer = setTimeout(() => {
+        handleStartGame();
+      }, 3000);
+      
+      return () => {
+        clearInterval(timer);
+        clearTimeout(startTimer);
+      };
+    }
+  }, [allReady, allPlayers.length]);
+
+  const handleStartGame = () => {
+    if (!isNetHost) return;
+
+    // 合并本地和远程玩家（使用 ref 确保拿到最新值）
+    const currentRemotePlayers = remotePlayersRef.current;
+    const players: Player[] = [...room.players.map(p => ({ ...p, isReady: p.id === myPlayer.id ? myPlayerReady : p.isReady })), ...currentRemotePlayers];
+    let aiIdx = 0;
+    
+    while (players.length < effectiveMaxPlayers) {
+      players.push({
+        id: `ai_${Date.now()}_${aiIdx}`,
+        name: AI_NAMES[aiIdx % AI_NAMES.length],
+        avatar: AI_AVATARS[aiIdx % AI_AVATARS.length],
+        isHuman: false,
+        isAI: true,
+        cards: [],
+        team: null,
+        declaredTeam: null,
+        isReady: true,
+        position: players.length,
+        isFinished: false,
+        finishRank: 0,
+      });
+      aiIdx++;
+    }
+    
+    initGame(players, effectiveMaxPlayers as 5 | 6, myPlayer.id);
+    
+    // 通知 Guest 游戏开始
+    const net = usePeerNetwork();
+    net.broadcastRoomState({
+      gameStarted: true,
+      players: players.map(p => ({ id: p.id, name: p.name, avatar: p.avatar })),
+      host: effectiveHost,
+      maxPlayers: effectiveMaxPlayers,
+      roomCode: roomCode || '',
+    });
+    console.log('[RoomPage-Host] Game starting, notified guests');
+    
+    onStartGame();
+  };
+
+  const handleReady = () => {
+    if (isNetHost) {
+      // Host 端：本地准备操作
+      if (!myPlayerReady) {
+        setMyPlayerReady(true);
+      }
+    } else {
+      // Guest 端：通过网络发送准备请求给 Host
+      if (!myPlayerReady) {
+        const net = usePeerNetwork();
+        net.sendToHost({
+          type: 'action',
+          payload: { action: 'roomReady', playerId: myPlayer.id },
+        });
+        setMyPlayerReady(true);
+      }
+    }
+  };
+
+  const handleLeave = () => {
+    onLeave();
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-[#0a0f1e] via-[#0d1f3c] to-[#0a1628] flex flex-col">
+      {/* 顶栏 */}
+      <header className="border-b border-white/10 px-6 py-4">
+        <div className="max-w-4xl mx-auto flex items-center justify-between">
+          <button className="text-gray-400 hover:text-white transition-colors flex items-center gap-1 text-sm" onClick={handleLeave}>
+            ← 离开房间
+          </button>
+          <h1 className="text-lg font-bold text-white font-mono tracking-widest text-[#f5a623]">{roomCode}</h1>
+          <div className="text-sm text-gray-400">
+            房间码
+          </div>
+        </div>
+      </header>
+
+      <div className="flex-1 max-w-4xl mx-auto w-full px-6 py-8">
+        {/* 倒计时 */}
+        {countdown !== null && (
+          <div className="text-center mb-6">
+            <div className="text-5xl font-bold text-[#f5a623] animate-pulse">{countdown}</div>
+            <p className="text-gray-400 mt-2">游戏即将开始...</p>
+          </div>
+        )}
+
+        {/* 房间信息 */}
+        <div className="glass-card p-4 mb-6 flex gap-4 text-sm">
+          <div className="text-center">
+            <p className="text-gray-400">游戏模式</p>
+            <p className="text-white font-medium">🌐 在线对战</p>
+          </div>
+          <div className="w-px bg-white/10" />
+          <div className="text-center">
+            <p className="text-gray-400">人数设置</p>
+            <p className="text-white font-medium">{effectiveMaxPlayers}人局</p>
+          </div>
+          <div className="w-px bg-white/10" />
+          <div className="text-center">
+            <p className="text-gray-400">当前人数</p>
+            <p className="text-white font-medium">{allPlayers.length}/{effectiveMaxPlayers}</p>
+          </div>
+          <div className="w-px bg-white/10" />
+          <div className="text-center">
+            <p className="text-gray-400">身份</p>
+            <p className={`font-medium ${isRoomHost ? 'text-yellow-400' : 'text-blue-400'}`}>
+              {isRoomHost ? '👑 房主' : '🎮 玩家'}
+            </p>
+          </div>
+        </div>
+
+        {/* 玩家列表 */}
+        <h2 className="text-white font-semibold mb-3">玩家列表</h2>
+        <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-6">
+          {Array.from({ length: effectiveMaxPlayers }).map((_, i) => {
+            const player = allPlayers[i];
+            const isMe = player?.id === myPlayer.id;
+            const isPlayerHost = player?.id === effectiveHost;
+            const playerReady = isMe ? myPlayerReady : player?.isReady;
+            
+            return (
+              <div
+                key={i}
+                className={`glass-card p-4 flex items-center gap-3 ${
+                  isMe ? 'border-[#f5a623]/30' : ''
+                } ${!player ? 'opacity-40' : ''}`}
+              >
+                <div className={`w-12 h-12 rounded-full flex items-center justify-center text-2xl border-2 ${
+                  player ? (isMe ? 'border-[#f5a623]' : 'border-white/20') : 'border-dashed border-white/20'
+                }`}>
+                  {player ? player.avatar : '?'}
+                </div>
+                <div className="flex-1 min-w-0">
+                  {player ? (
+                    <>
+                      <div className="flex items-center gap-1">
+                        <p className="text-sm font-medium text-white truncate">{player.name}</p>
+                        {isPlayerHost && <span className="text-xs text-yellow-400">👑</span>}
+                        {isMe && <span className="text-xs text-blue-400">（你）</span>}
+                      </div>
+                      <div className="mt-0.5">
+                        {playerReady || isPlayerHost ? (
+                          <span className="text-xs text-green-400">✓ 已准备</span>
+                        ) : (
+                          <span className="text-xs text-gray-500">等待准备...</span>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-sm text-gray-500">等待玩家...</p>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 操作按钮 */}
+        <div className="flex gap-3 justify-center">
+          {isRoomHost ? (
+            <>
+              <button
+                className={`btn-primary px-8 py-3 text-sm ${
+                  allPlayers.length < 1 ? 'opacity-50 cursor-not-allowed' : ''
+                }`}
+                onClick={handleStartGame}
+              >
+                🎮 开始游戏 ({allPlayers.length}/{effectiveMaxPlayers})
+              </button>
+              <p className="text-xs text-gray-500 self-center">
+                （不足人数将自动填充AI）
+              </p>
+            </>
+          ) : (
+            <button
+              className={`px-8 py-3 rounded-lg font-medium text-sm transition-all ${
+                myPlayerReady
+                  ? 'bg-green-500/20 border border-green-500/40 text-green-400'
+                  : 'btn-primary'
+              }`}
+              onClick={handleReady}
+              disabled={myPlayerReady}
+            >
+              {myPlayerReady ? '✓ 已准备' : '准备'}
+            </button>
+          )}
+        </div>
+
+        {/* 游戏提示 */}
+        <div className="glass-card p-4 mt-6">
+          <h3 className="text-sm font-medium text-white mb-2">💡 快速提示</h3>
+          <ul className="text-xs text-gray-400 space-y-1">
+            <li>• 持有红桃5的玩家最先出牌</li>
+            <li>• 持有♥3/♦3的玩家为三家阵营（5人局/6人局均为2人），其余为股家</li>
+            <li>• 三家有头游且无尾游 = 三家胜；股家同理</li>
+            <li>• 炸弹可以打任意普通牌，王炸打一切</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}

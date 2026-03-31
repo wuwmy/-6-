@@ -1,0 +1,765 @@
+/**
+ * PeerJS 网络层 - P2P 多人通信
+ * 
+ * 架构：
+ * - Host（房主）：运行完整游戏逻辑，广播状态
+ * - Guest（普通玩家）：接收状态，发送操作请求
+ * 
+ * 消息类型：
+ * - peer-join: Guest → Host，告诉 Host 自己的身份
+ * - peer-leave: 断开连接通知
+ * - room-state: Host → Guest，房间状态同步（玩家列表、准备状态）
+ * - game-state: Host → Guest，完整游戏状态同步（打牌阶段）
+ * - action: Guest → Host，操作请求（准备、亮牌、出牌、pass）
+ */
+
+import Peer, { DataConnection } from 'peerjs';
+
+// ===== 消息类型 =====
+export interface NetMessage {
+  type: string;
+  payload: any;
+}
+
+export interface PeerInfo {
+  peerId: string;
+  playerId: string;
+  playerName: string;
+  avatar: string;
+}
+
+export interface ConnectionInfo {
+  peerId: string;
+  playerId: string;
+  playerName: string;
+  avatar: string;
+  conn: DataConnection;
+}
+
+// ===== Peer Store =====
+type ConnectionHandler = (msg: NetMessage) => void;
+type StatusHandler = (status: string) => void;
+
+// Host 的玩家信息（用于在 peerStore 层直接构建 room-state 广播）
+let hostPlayerInfo: {
+  playerId: string;
+  playerName: string;
+  avatar: string;
+} | null = null;
+
+interface PeerNetwork {
+  peer: Peer | null;
+  myPeerId: string;
+  myPlayerId: string;
+  isHost: boolean;
+  roomCode: string;       // 房间码（6位大写字母+数字）
+  connections: ConnectionInfo[];
+  
+  // 事件回调
+  onMessage: ConnectionHandler | null;
+  onStatusChange: StatusHandler | null;
+  onPlayerJoin: ((info: PeerInfo) => void) | null;
+  onPlayerLeave: ((info: { peerId: string; playerId: string }) => void) | null;
+  onRoomState: ((state: any) => void) | null;  // Guest 接收房间状态
+  
+  // 方法
+  init: (playerId: string, playerName: string, avatar: string) => void;
+  destroy: () => void;
+  createRoom: () => Promise<string>;  // 返回房间码
+  joinRoom: (roomCode: string, playerId: string, playerName: string, avatar: string) => Promise<boolean>;
+  broadcast: (msg: NetMessage) => void;
+  broadcastRoomState: (state: any) => void;  // Host 广播房间状态
+  sendToHost: (msg: NetMessage) => void;
+  getHostConnection: () => DataConnection | null;
+  getConnectedPlayers: () => PeerInfo[];
+  setHostPlayerInfo: (info: { playerId: string; playerName: string; avatar: string }) => void;  // Host 设置自己的玩家信息
+  configureSignalServer: (config: SignalServerConfig) => void;
+  getSignalServerConfig: () => SignalServerConfig | null;
+  clearSignalServerConfig: () => void;
+  configureTurnServer: (config: TurnServerConfig) => void;
+  getTurnServerConfig: () => TurnServerConfig | null;
+  clearTurnServerConfig: () => void;
+}
+
+export interface SignalServerConfig {
+  host: string;
+  port: number;
+  path: string;
+  secure: boolean;
+}
+
+export interface TurnServerConfig {
+  url: string;       // 如 turn:your-server.com:3478 或 turns:your-server.com:5349
+  username: string;
+  credential: string;
+}
+
+const SIGNAL_CONFIG_KEY = 'zhaguzi_signal_config';
+const TURN_CONFIG_KEY = 'zhaguzi_turn_config';
+
+// 默认 TURN 服务器（ExpressTurn 免费版）
+const DEFAULT_TURN_CONFIG: TurnServerConfig = {
+  url: 'turn:free.expressturn.com:3478',
+  username: '000000002090277030',
+  credential: 'Zut+zGkH3spNS1e1psFI76gyhjg=',
+};
+
+export const usePeerNetwork = (() => {
+  let peer: Peer | null = null;
+  let myPeerId = '';
+  let myPlayerId = '';
+  let isHost = false;
+  let roomCode = '';
+  let connections: ConnectionInfo[] = [];
+  let hostConnection: DataConnection | null = null;
+  let initializedPlayerId = ''; // 防止 StrictMode 重复 init
+  let initInProgress = false;
+  
+  // 事件回调
+  let onMessage: ConnectionHandler | null = null;
+  let onStatusChange: StatusHandler | null = null;
+  let onPlayerJoin: ((info: PeerInfo) => void) | null = null;
+  let onPlayerLeave: ((info: { peerId: string; playerId: string }) => void) | null = null;
+  let onRoomState: ((state: any) => void) | null = null;
+
+  // Peer ready 状态标记
+  let peerIsReady = false;
+
+  // 信令服务器配置（可通过 configureSignalServer 动态修改）
+  let signalConfig: SignalServerConfig | null = null;
+
+  // TURN 服务器配置
+  let turnConfig: TurnServerConfig | null = null;
+
+  // ===== TURN 配置 =====
+
+  function configureTurnServer(config: TurnServerConfig) {
+    turnConfig = config;
+    localStorage.setItem(TURN_CONFIG_KEY, JSON.stringify(config));
+    console.log('[PeerJS] TURN 服务器已配置:', config.url);
+  }
+
+  function getTurnServerConfig(): TurnServerConfig | null {
+    if (turnConfig) return turnConfig;
+    try {
+      const saved = localStorage.getItem(TURN_CONFIG_KEY);
+      if (saved) {
+        turnConfig = JSON.parse(saved);
+        return turnConfig;
+      }
+    } catch {}
+    return null;
+  }
+
+  function clearTurnServerConfig() {
+    turnConfig = null;
+    localStorage.removeItem(TURN_CONFIG_KEY);
+    console.log('[PeerJS] TURN 服务器配置已清除');
+  }
+
+  /**
+   * 动态配置信令服务器地址
+   * 配置后需要 destroy + init 重新创建 Peer 才能生效
+   */
+  function configureSignalServer(config: SignalServerConfig) {
+    signalConfig = config;
+    localStorage.setItem(SIGNAL_CONFIG_KEY, JSON.stringify(config));
+    console.log('[PeerJS] 信令服务器已配置:', config);
+  }
+
+  /**
+   * 获取当前信令服务器配置
+   */
+  function getSignalServerConfig(): SignalServerConfig | null {
+    if (signalConfig) return signalConfig;
+    // 尝试从 localStorage 恢复
+    try {
+      const saved = localStorage.getItem(SIGNAL_CONFIG_KEY);
+      if (saved) {
+        signalConfig = JSON.parse(saved);
+        return signalConfig;
+      }
+    } catch {}
+    return null;
+  }
+
+  /**
+   * 清除信令服务器配置（恢复为 .env 默认值）
+   */
+  function clearSignalServerConfig() {
+    signalConfig = null;
+    localStorage.removeItem(SIGNAL_CONFIG_KEY);
+    console.log('[PeerJS] 信令服务器配置已清除，将使用默认配置');
+  }
+
+  function generateRoomCode(): string {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 去掉容易混淆的I/O/0/1
+    let code = '';
+    for (let i = 0; i < 6; i++) {
+      code += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    return code;
+  }
+
+  /**
+   * 安全地创建 Peer 实例
+   * 如果提供了 fixedId，使用固定 ID（Host 用）
+   * 返回一个 promise，在 peer open 后 resolve peerId
+   */
+  function createPeer(fixedId?: string, skipUnavailableReject = false): Promise<string> {
+    // 清理旧状态
+    peerIsReady = false;
+
+    // 销毁旧 peer
+    if (peer) {
+      try { peer.destroy(); } catch {}
+      peer = null;
+    }
+
+    return new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        console.error('[PeerJS] >>> TIMEOUT: 连接信令服务器超时 (15s)');
+        reject(new Error('PeerJS 连接超时'));
+      }, 15000);
+
+      // 信令服务器地址（优先级从高到低）：
+      // 1. 动态配置（通过 configureSignalServer 设置，保存在 localStorage）
+      // 2. 环境变量配置（.env 中的 VITE_PEER_*）
+      // 3. 回退到本地 Vite 代理（仅局域网可用）
+      const dynamicConfig = getSignalServerConfig();
+      const envHost = import.meta.env.VITE_PEER_HOST as string | undefined;
+      const envPort = import.meta.env.VITE_PEER_PORT as string | undefined;
+      const envSecure = import.meta.env.VITE_PEER_SECURE as string | undefined;
+
+      // 动态构建 ICE 服务器列表
+      const iceServers: Array<Record<string, unknown>> = [
+        { urls: 'stun:stun.miwifi.com:3478' },
+        { urls: 'stun:stun.chat.bilibili.com:3478' },
+        { urls: 'stun:stun.cdnbye.com:3478' },
+      ];
+
+      // TURN 服务器：优先使用用户自定义配置，否则使用默认 ExpressTurn
+      const turn = getTurnServerConfig();
+      const activeTurn = turn || DEFAULT_TURN_CONFIG;
+      iceServers.push({
+        urls: activeTurn.url,
+        username: activeTurn.username,
+        credential: activeTurn.credential,
+      });
+      console.log('[PeerJS] 使用 TURN 服务器:', activeTurn.url, turn ? '(自定义)' : '(默认)');
+
+      let peerConfig: Record<string, unknown>;
+      if (dynamicConfig) {
+        // 优先使用动态配置（用户在页面上手动设置的）
+        peerConfig = {
+          host: dynamicConfig.host,
+          port: dynamicConfig.port,
+          path: dynamicConfig.path,
+          secure: dynamicConfig.secure,
+          config: { iceServers },
+        };
+        console.log('[PeerJS] 使用动态配置的信令服务器');
+      } else if (envHost) {
+        // 环境变量配置
+        peerConfig = {
+          host: envHost,
+          port: envPort ? parseInt(envPort, 10) : 443,
+          path: '/',
+          secure: envSecure !== undefined ? envSecure === 'true' : true,
+          config: { iceServers },
+        };
+        console.log('[PeerJS] 使用 .env 配置的信令服务器');
+      } else {
+        // 回退到本地 Vite 代理（仅局域网可用）
+        console.warn('[PeerJS] 未配置信令服务器，将使用本地 Vite 代理（仅局域网可用）');
+        const port = parseInt(location.port, 10);
+        peerConfig = {
+          host: location.hostname,
+          port: port || (location.protocol === 'https:' ? 443 : 80),
+          path: '/peerjs',
+          secure: location.protocol === 'https:',
+          config: { iceServers },
+        };
+      }
+      console.log('[PeerJS] >>> 信令服务器配置:', peerConfig);
+      console.log('[PeerJS] >>> fixedId:', fixedId || '(随机)');
+
+      const newPeer = fixedId
+        ? new Peer(fixedId, peerConfig)
+        : new Peer(peerConfig);
+      peer = newPeer;
+
+      newPeer.on('open', (id) => {
+        clearTimeout(timeout);
+        myPeerId = id;
+        peerIsReady = true;
+        console.log('[PeerJS] >>> 成功! Peer ready, id:', id);
+        onStatusChange?.('connected');
+        resolve(id);
+      });
+
+      newPeer.on('error', (err) => {
+        console.error('[PeerJS] >>> 错误! type:', err.type, 'message:', err.message);
+        clearTimeout(timeout);
+        if (err.type === 'peer-unavailable') {
+          // peer-unavailable 不应导致 Peer 创建失败
+          // 这只是在尝试连接不存在的对端时触发的，Peer 本身仍然可用
+          if (skipUnavailableReject) {
+            console.warn('[PeerJS] >>> peer-unavailable 被忽略（skipUnavailable=true）');
+            return; // 不 reject
+          }
+          onStatusChange?.('room-not-found');
+          reject(new Error('peer-unavailable'));
+        } else if (err.type === 'unavailable-id') {
+          onStatusChange?.('id-conflict');
+          reject(new Error('unavailable-id'));
+        } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error' || err.type === 'socket-closed') {
+          console.error('[PeerJS] >>> 网络错误! 请检查信令服务器是否可达');
+          onStatusChange?.('网络连接失败，请检查网络');
+          reject(new Error(err.message || 'Network error'));
+        } else {
+          onStatusChange?.('error');
+          reject(new Error(err.message || 'Peer error'));
+        }
+      });
+
+      newPeer.on('disconnected', () => {
+        console.warn('[PeerJS] >>> 断开连接，尝试重连...');
+        onStatusChange?.('disconnected');
+        // 自动重连
+        setTimeout(() => {
+          if (peer && !peer.destroyed) {
+            try { peer.reconnect(); } catch {}
+          }
+        }, 2000);
+      });
+    });
+  }
+
+  function setupConnection(conn: DataConnection) {
+    console.log('[PeerJS] Setting up connection:', conn.peer, 'reliable:', conn.reliable, 'open:', conn.open);
+    conn.on('open', () => {
+      console.log('[PeerJS] Connection open:', conn.peer, 'dataChannel:', (conn as any).dataChannel?.readyState);
+    });
+
+    conn.on('data', (data: any) => {
+      const msg = data as NetMessage;
+      if (!msg || !msg.type) return;
+      console.log('[PeerJS] 收到数据 from', conn.peer, 'type:', msg.type);
+      
+      // 处理连接级别的消息
+      if (msg.type === 'peer-join') {
+        // 对方发送了自己的身份信息
+        const info = msg.payload as PeerInfo;
+        const existing = connections.find(c => c.peerId === info.peerId);
+        if (!existing) {
+          connections.push({
+            peerId: info.peerId,
+            playerId: info.playerId,
+            playerName: info.playerName,
+            avatar: info.avatar,
+            conn,
+          });
+          console.log('[PeerJS] Player joined:', info.playerName, info.playerId, '当前连接数:', connections.length);
+
+          // Host：在 peerStore 层直接广播 room-state（不依赖 React 回调）
+          if (isHost && hostPlayerInfo) {
+            const roomState = {
+              players: [
+                { id: hostPlayerInfo.playerId, name: hostPlayerInfo.playerName, avatar: hostPlayerInfo.avatar, isReady: true, isHuman: true, isAI: false },
+                ...connections.map(c => ({ id: c.playerId, name: c.playerName, avatar: c.avatar, isReady: false, isHuman: true, isAI: false })),
+              ],
+              host: hostPlayerInfo.playerId,
+              roomCode: roomCode,
+            };
+            console.log('[PeerJS] Broadcasting room-state (from store), players:', roomState.players.length);
+            // 延迟 100ms 后广播，确保新连接完全就绪
+            setTimeout(() => {
+              const msg: NetMessage = { type: 'room-state', payload: roomState };
+              let sent = 0;
+              connections.forEach(c => {
+                if (c.conn.open) {
+                  try {
+                    c.conn.send(msg);
+                    sent++;
+                  } catch (e) {
+                    console.error('[PeerJS] Store-level broadcast error:', e);
+                  }
+                }
+              });
+              console.log('[PeerJS] Room-state broadcast sent from store, sent:', sent, ', total connections:', connections.length);
+            }, 100);
+          }
+
+          // 仍然通知 React 层（用于更新 UI，即使延迟也没关系）
+          onPlayerJoin?.(info);
+
+          // Host 回复确认，让 Guest 知道已被接受
+          if (isHost) {
+            try {
+              conn.send({ type: 'peer-join-ack', payload: { peerId: myPeerId, playerId: myPlayerId } });
+              console.log('[PeerJS] 已回复 peer-join-ack 给', info.playerName);
+            } catch (e) {
+              console.error('[PeerJS] 回复 peer-join-ack 失败:', e);
+            }
+          }
+        } else {
+          console.log('[PeerJS] Player already exists:', info.playerName, info.playerId);
+        }
+        return;
+      }
+      
+      if (msg.type === 'peer-leave') {
+        const leavingPeerId = msg.payload as string;
+        const leaving = connections.find(c => c.peerId === leavingPeerId);
+        connections = connections.filter(c => c.peerId !== leavingPeerId);
+        console.log('[PeerJS] Player left:', leavingPeerId, leaving?.playerId);
+        onPlayerLeave?.({ peerId: leavingPeerId, playerId: leaving?.playerId || '' });
+        return;
+      }
+
+      // 房间状态同步（Host → Guest）
+      if (msg.type === 'room-state') {
+        onRoomState?.(msg.payload);
+        return;
+      }
+
+      // 其他消息交给上层处理
+      onMessage?.(msg);
+    });
+
+    conn.on('close', () => {
+      console.log('[PeerJS] Connection closed:', conn.peer);
+      const removed = connections.find(c => c.conn === conn);
+      if (removed) {
+        connections = connections.filter(c => c.conn !== conn);
+        onPlayerLeave?.({ peerId: removed.peerId, playerId: removed.playerId });
+      }
+      if (hostConnection === conn) {
+        hostConnection = null;
+        onStatusChange?.('disconnected');
+      }
+    });
+
+    conn.on('error', (err) => {
+      console.error('[PeerJS] Connection error:', err);
+    });
+  }
+
+  /**
+   * 等待 peer 就绪
+   * 如果 peer 已经 open，立即返回；否则等待 open 事件
+   */
+  async function ensurePeerReady(): Promise<string> {
+    if (peerIsReady && myPeerId && peer && !peer.destroyed) {
+      return myPeerId;
+    }
+    // peer 还没 ready，重新创建
+    // skipUnavailableReject=true: peer-unavailable 不应导致 Peer 创建失败
+    const id = await createPeer(undefined, true);
+    return id;
+  }
+
+  const network: PeerNetwork = {
+    get peer() { return peer; },
+    get myPeerId() { return myPeerId; },
+    get myPlayerId() { return myPlayerId; },
+    get isHost() { return isHost; },
+    get roomCode() { return roomCode; },
+    get connections() { return connections; },
+    
+    // 回调属性使用 getter/setter 代理到模块级变量
+    // 这样 React 组件设置 net.onRoomState = cb 时，setupConnection 里的闭包也能读到
+    get onMessage() { return onMessage; },
+    set onMessage(v: ConnectionHandler | null) { onMessage = v; },
+    get onStatusChange() { return onStatusChange; },
+    set onStatusChange(v: StatusHandler | null) { onStatusChange = v; },
+    get onPlayerJoin() { return onPlayerJoin; },
+    set onPlayerJoin(v: ((info: PeerInfo) => void) | null) { onPlayerJoin = v; },
+    get onPlayerLeave() { return onPlayerLeave; },
+    set onPlayerLeave(v: ((info: { peerId: string; playerId: string }) => void) | null) { onPlayerLeave = v; },
+    get onRoomState() { return onRoomState; },
+    set onRoomState(v: ((state: any) => void) | null) { onRoomState = v; },
+
+    init(playerId: string, _playerName: string, _avatar: string) {
+      console.log('[PeerJS] init() called, playerId:', playerId);
+      
+      // 防止 StrictMode 重复 init（reconnectPhase 会再次调用）
+      // 如果同一个 playerId 已经初始化过且 peer 仍然有效，跳过
+      if (initializedPlayerId === playerId && peerIsReady && peer && !peer.destroyed) {
+        console.log('[PeerJS] init() skipped: already initialized with same playerId, peer is ready');
+        return;
+      }
+      
+      // 如果正在初始化中，跳过（防止并发 init）
+      if (initInProgress) {
+        console.log('[PeerJS] init() skipped: init already in progress');
+        return;
+      }
+      
+      initializedPlayerId = playerId;
+      myPlayerId = playerId;
+      isHost = false;
+      roomCode = '';
+      connections = [];
+      hostConnection = null;
+      initInProgress = true;
+
+      // 创建随机 ID 的 peer（Guest 用）
+      createPeer().then(id => {
+        console.log('[PeerJS] init() peer ready, id:', id);
+        initInProgress = false;
+      }).catch(err => {
+        console.error('[PeerJS] init() failed:', err.message);
+        initInProgress = false;
+        initializedPlayerId = ''; // 失败后允许重试
+      });
+    },
+
+    destroy() {
+      connections.forEach(c => {
+        try { c.conn.close(); } catch {}
+      });
+      connections = [];
+      hostConnection = null;
+      hostPlayerInfo = null;
+      if (peer) {
+        try { peer.destroy(); } catch {}
+        peer = null;
+      }
+      myPeerId = '';
+      myPlayerId = '';
+      isHost = false;
+      roomCode = '';
+      peerIsReady = false;
+      initializedPlayerId = '';
+      initInProgress = false;
+    },
+
+    async createRoom() {
+      // 尝试创建，最多重试3次（处理 ID 冲突）
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const code = generateRoomCode();
+        const hostPeerId = `zg-${code}`;
+        
+        try {
+          isHost = true;
+          console.log('[PeerJS] createRoom() attempt', attempt + 1, 'hostPeerId:', hostPeerId);
+          const id = await createPeer(hostPeerId);
+          roomCode = code;
+          myPeerId = id;
+          console.log('[PeerJS] createRoom() peer ready, id:', id);
+
+          // Host 需要监听 connection 事件
+          peer!.on('connection', (conn) => {
+            console.log('[PeerJS] >>> Host received connection from:', conn.peer);
+            setupConnection(conn);
+          });
+
+          console.log('[PeerJS] Room created:', code);
+          return code;
+        } catch (err: any) {
+          console.warn(`[PeerJS] createRoom attempt ${attempt + 1} failed:`, err.message);
+          if (err.message !== 'unavailable-id') {
+            // 非 ID 冲突错误，不重试
+            throw err;
+          }
+          // ID 冲突，继续重试
+        }
+      }
+      throw new Error('创建房间失败：房间码冲突次数过多');
+    },
+
+    async joinRoom(targetCode: string, playerId: string, playerName: string, avatar: string) {
+      console.log('[PeerJS] >>> joinRoom 开始, 目标房间码:', targetCode);
+      try {
+        // 确保自身 peer 已就绪
+        console.log('[PeerJS] >>> joinRoom: 调用 ensurePeerReady...');
+        await ensurePeerReady();
+        console.log('[PeerJS] >>> joinRoom: ensurePeerReady 成功, myPeerId:', myPeerId);
+
+        if (!peer) {
+          console.error('[PeerJS] >>> joinRoom: peer 为 null!');
+          onStatusChange?.('网络连接失败');
+          return false;
+        }
+
+        if (!peerIsReady) {
+          console.error('[PeerJS] >>> joinRoom: peer 未就绪 (peerIsReady=false)');
+          onStatusChange?.('网络连接失败');
+          return false;
+        }
+
+        const hostPeerId = `zg-${targetCode}`;
+        console.log('[PeerJS] >>> joinRoom: 尝试连接 Host, peerId:', hostPeerId);
+        
+        // 监听 peer-unavailable 事件，当 Host 不存在时快速失败
+        let peerUnavailable = false;
+        let connectionError: any = null;
+        const unavailableHandler = (err: any) => {
+          console.error('[PeerJS] >>> joinRoom: peer error 事件:', err.type, err.message);
+          if (err.type === 'peer-unavailable') {
+            console.error('[PeerJS] >>> joinRoom: Host 不在线!');
+            peerUnavailable = true;
+            onStatusChange?.('房间不存在或已关闭');
+          } else {
+            connectionError = err;
+          }
+        };
+        peer.on('error', unavailableHandler);
+        
+        return new Promise<boolean>((resolve) => {
+          const conn = peer!.connect(hostPeerId, { reliable: true });
+          console.log('[PeerJS] >>> joinRoom: peer.connect() 已调用, 等待连接...');
+          
+          const timeout = setTimeout(() => {
+            console.error('[PeerJS] >>> joinRoom: 超时! (15s), peerUnavailable:', peerUnavailable, 'connectionError:', connectionError?.message);
+            try { conn.close(); } catch {}
+            peer?.off('error', unavailableHandler);
+            if (peerUnavailable) {
+              resolve(false);
+            } else if (connectionError) {
+              onStatusChange?.('连接失败: ' + (connectionError.message || connectionError.type));
+              resolve(false);
+            } else {
+              onStatusChange?.('连接超时，请检查房间码是否正确');
+              resolve(false);
+            }
+          }, 15000);
+
+          conn.on('open', () => {
+            console.log('[PeerJS] >>> joinRoom: 连接成功!');
+            clearTimeout(timeout);
+            peer?.off('error', unavailableHandler);
+            hostConnection = conn;
+            roomCode = targetCode;
+            isHost = false;
+            myPlayerId = playerId;
+            
+            setupConnection(conn);
+            
+            // 延迟发送身份信息，等待 DataChannel 完全就绪（TURN 中继需要更长时间）
+            const peerJoinMsg: NetMessage = {
+              type: 'peer-join',
+              payload: {
+                peerId: myPeerId,
+                playerId,
+                playerName,
+                avatar,
+              }
+            };
+            
+            const sendWithRetry = (attempt: number) => {
+              if (attempt <= 0) {
+                console.error('[PeerJS] >>> joinRoom: peer-join 发送失败（重试耗尽）');
+                return;
+              }
+              try {
+                conn.send(peerJoinMsg);
+                console.log('[PeerJS] >>> joinRoom: 已发送 peer-join 消息 (attempt ' + (4 - attempt + 1) + '), 房间:', targetCode);
+              } catch (e) {
+                console.warn('[PeerJS] >>> joinRoom: 发送失败，重试...', e);
+                setTimeout(() => sendWithRetry(attempt - 1), 500);
+                return;
+              }
+              // 额外再发一次确保到达
+              setTimeout(() => {
+                try {
+                  conn.send(peerJoinMsg);
+                  console.log('[PeerJS] >>> joinRoom: 确认发送 peer-join (duplicate)');
+                } catch {}
+              }, 1000);
+            };
+
+            // 延迟 300ms 后发送（等待 ICE 协商完成）
+            setTimeout(() => sendWithRetry(3), 300);
+            
+            onStatusChange?.('connected');
+            resolve(true);
+          });
+
+          conn.on('error', (err) => {
+            console.error('[PeerJS] >>> joinRoom: conn error:', err.type, err.message);
+            clearTimeout(timeout);
+            peer?.off('error', unavailableHandler);
+            onStatusChange?.('连接房间失败: ' + (err.message || err.type));
+            resolve(false);
+          });
+        });
+      } catch (err: any) {
+        console.error('[PeerJS] >>> joinRoom: catch 异常:', err.message, err.stack);
+        onStatusChange?.('加入失败: ' + (err.message || '未知错误'));
+        return false;
+      }
+    },
+
+    broadcast(msg: NetMessage) {
+      connections.forEach(c => {
+        if (c.conn.open) {
+          try {
+            c.conn.send(msg);
+          } catch (e) {
+            console.error('[PeerJS] Broadcast error:', e);
+          }
+        }
+      });
+    },
+
+    broadcastRoomState(state: any) {
+      const msg: NetMessage = { type: 'room-state', payload: state };
+      let sent = 0;
+      let skipped = 0;
+      connections.forEach(c => {
+        if (c.conn.open) {
+          try {
+            c.conn.send(msg);
+            sent++;
+          } catch (e) {
+            console.error('[PeerJS] Room state broadcast error:', e);
+          }
+        } else {
+          skipped++;
+          console.warn('[PeerJS] broadcastRoomState: 连接未就绪, peerId:', c.peerId, 'open:', c.conn.open);
+        }
+      });
+      console.log('[PeerJS] broadcastRoomState: 已发送', sent, '条, 跳过', skipped, '条, players:', state.players?.length);
+    },
+
+    sendToHost(msg: NetMessage) {
+      if (hostConnection && hostConnection.open) {
+        try {
+          hostConnection.send(msg);
+        } catch (e) {
+          console.error('[PeerJS] Send to host error:', e);
+        }
+      }
+    },
+
+    getHostConnection() {
+      return hostConnection;
+    },
+
+    getConnectedPlayers() {
+      return connections.map(c => ({
+        peerId: c.peerId,
+        playerId: c.playerId,
+        playerName: c.playerName,
+        avatar: c.avatar,
+      }));
+    },
+
+    setHostPlayerInfo(info: { playerId: string; playerName: string; avatar: string }) {
+      hostPlayerInfo = info;
+      console.log('[PeerJS] Host player info set:', info.playerName, info.playerId);
+    },
+
+    configureSignalServer,
+    getSignalServerConfig,
+    clearSignalServerConfig,
+    configureTurnServer,
+    getTurnServerConfig,
+    clearTurnServerConfig,
+  };
+
+  return () => network;
+})();
